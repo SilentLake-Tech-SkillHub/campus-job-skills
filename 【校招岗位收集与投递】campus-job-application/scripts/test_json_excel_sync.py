@@ -18,6 +18,7 @@ HEAD = ['地区', '公司', '主要行业', '企业性质', '岗位名称', '工
 LABELS = [
     {"value": "岗位待筛选", "definition": "x"},
     {"value": "岗位待投递", "definition": "x"},
+    {"value": "岗位失效/关闭", "definition": "x"},
     {"value": "岗位已投递", "definition": "x"},
     {"value": "岗位不符合用户要求", "definition": "x"},
 ]
@@ -280,12 +281,59 @@ class SyncTests(unittest.TestCase):
         ws = load_workbook(self.root / 'book.xlsx')['中国大陆']
         self.assertEqual([ws.cell(r, 10).value for r in range(3, 7)], ['岗位待投递', '岗位待投递', '岗位不符合用户要求', '岗位不符合用户要求'])
 
-    def test_no_closure_before_quota_is_filled_and_overfill_rejected(self):
+    def test_reserves_do_not_consume_quota_and_close_only_on_actual_cap(self):
         self.migrate()
         out = json.loads(self.run_cmd('propose', '--input', self.items([self.role(0, '岗位待投递')])).stdout)
         self.assertEqual(out['quota_closure_changes'], 0)
-        p = self.run_cmd('confirm', '--input', self.items([self.role(i, '岗位待投递') for i in range(3)]), '--quote', 'x', ok=False)
-        self.assertIn('超过本轮名额', p.stderr)
+        self.run_cmd('set-quota-rules', '--input', self.items([self.quota(3)]))
+        def confirm(ids, status):
+            return json.loads(self.run_cmd('confirm','--input',self.items([self.role(i,status) for i in ids]),'--quote','x').stdout)
+        def count():
+            return next(iter(S.quota_records(self.master())))[1]['当前投递数量']
+        picked = confirm(range(4),'岗位待投递')
+        self.assertEqual(count(),0)
+        self.assertIn('含备选共 4 个',str(picked))
+        self.assertFalse(confirm([0,1],'岗位已投递')['quota_closure_changes'])
+        self.assertEqual(count(),2)
+        preview=json.loads(self.run_cmd('propose','--input',self.items([self.role(2,'岗位已投递')])).stdout)
+        self.assertIn('名额用尽',str(preview))
+        result=confirm([2],'岗位已投递')
+        self.assertEqual(result['show_user_exactly'],preview['show_user_exactly'])
+        self.assertEqual(count(),3)
+        self.assertEqual(len(result['quota_closure_changes']),1)
+        ws=load_workbook(self.root/'book.xlsx')['中国大陆']
+        self.assertEqual([ws.cell(6,col).value for col in (10,11)],['岗位失效/关闭','名额用尽'])
+        self.assertFalse(confirm([2],'岗位已投递')['quota_closure_changes'])
+
+    def test_plan_bu_rolling_and_actual_close_precedes_selection(self):
+        self.migrate()
+        ctx = S.Ctx(self.root,'产品管理/labels.json')
+        plan = self.quota(1,scope='秋招')
+        plan['适用计划/批次'] = '秋招'
+        bu = dict(plan, 范围='技术')
+        self.run_cmd('set-quota-rules','--input',self.items([self.quota(2),plan,bu]))
+        m = self.master()
+        sheet=m['sheets'][0]
+        M.add_columns(sheet, ('校招计划',))
+        idx=S.headers(sheet)
+        for i,(group,dept,status) in enumerate([('秋招','技术','岗位终止'),('秋招','技术','岗位待筛选'),
+                                                 ('秋招','设计','岗位待投递'),('春招','技术','岗位待筛选')]):
+            _,_,r=S.find_row(ctx,m,S.resolve_key(ctx,m,self.role(i,status)))
+            for key,val in [('校招计划',group),('所属BU',dept),(ctx.column,status)]:
+                S.set_cell(r,idx[key],val)
+        self.assertEqual(len(S.load_quotas(ctx,m)[1]),3)
+        projection={q['范围']:q for q in S.quota_projection(ctx,m,M.resolve_company(m,'甲公司'))}
+        self.assertEqual(projection['技术']['岗位编码'],sorted([self.code(0),self.code(1)]))
+        self.assertEqual(len(projection['秋招']['岗位编码']),3)
+        self.assertEqual(projection['公司总量']['已占用'],[self.code(0)])
+        derived,over=S.quota_closure(ctx,m)
+        self.assertEqual(len(derived),3)
+        self.assertEqual({d['key']['code']:d['to'] for d in derived},
+                         {self.code(1):'岗位失效/关闭',self.code(2):'岗位失效/关闭',self.code(3):'岗位不符合用户要求'})
+        self.assertEqual(over,[])
+        for _,v in S.quota_records(m):
+            for rolling, n in [('是',0),('否',1),('公司未披露',1)]:
+                self.assertEqual(len(S.quota_usage(ctx,m,dict(v,是否可以滚动投递=rolling))[1]),n)
 
     def new_role(self, company, link, title, **values):
         return {"key": {"sheet": "中国大陆", "company": company, "role": "new"},
@@ -347,7 +395,7 @@ class SyncTests(unittest.TestCase):
         self.assertNotIn('每人限投2个岗位', json.dumps(master, ensure_ascii=False))
         self.run_cmd('confirm', '--input', self.items([self.role(0, '岗位待投递')]), '--quote', '选0')
         master = json.loads((self.root / '岗位交接/工作簿全量.json').read_text(encoding='utf-8'))
-        self.assertEqual({(v['公司'], v['范围']): v['当前投递数量'] for r, v in S.quota_records(master)}[('甲公司', '公司总量')], 1)
+        self.assertEqual({(v['公司'], v['范围']): v['当前投递数量'] for r, v in S.quota_records(master)}[('甲公司', '公司总量')], 0)
         for bad, msg in ((dict(self.quota(1), **{"是否可以滚动投递": "未知"}), '是/否/公司未披露'),
                          (dict(self.quota('未知')), '投递上限'),
                          (dict(self.quota(1), **{"当前投递数量": 5}), '当前投递数量')):
@@ -460,7 +508,7 @@ class SyncTests(unittest.TestCase):
     def test_report_summarizes_company_from_master_json(self):
         out = json.loads(self.run_cmd('report', '--company', '甲公司', '--company', '乙公司').stdout)
         a, b = out
-        self.assertEqual((a['岗位']['总数'], a['岗位']['按投递状态'], a['岗位']['用户已选（计入名额）']), (4, {'旧值': 4}, 0))
+        self.assertEqual((a['岗位']['总数'], a['岗位']['按投递状态'], a['岗位']['待投递备选数']), (4, {'旧值': 4}, 0))
         self.assertEqual([(q['范围'], q['投递上限'], q['剩余']) for q in a['投递名额']], [('公司总量', 2, 2)])
         self.assertEqual((b['岗位']['总数'], b['投递名额'], b['地区表']), (0, [], ['中国大陆']))
         self.assertNotEqual(self.run_cmd('report', '--company', '不存在', ok=False).returncode, 0)

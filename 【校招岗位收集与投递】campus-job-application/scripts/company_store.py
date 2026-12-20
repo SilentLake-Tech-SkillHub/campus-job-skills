@@ -256,10 +256,51 @@ class Store:
 
     def build(self, master, code, records, old=None):
         sites, roles = self.project(master, code, records)
+        # The closure note replaces the comment, but cannot change the
+        # approved role link or its locator inside an existing handoff.
+        if old and ((old.get('批次') or {}).get('确认') or {}).get('contentSha256') == content_sha(old):
+            selected = set(old['批次']['选中岗位'])
+            previous = {r['岗位编码']: r for r in old['岗位']}
+            exhausted = {r['values'].get(M.ROLE_CODE_COL) for r in records
+                         if r['values'].get(S.NOTE_COL) == '名额用尽'}
+            for role in roles:
+                key = role['岗位编码']
+                prior = previous.get(key)
+                if (prior and key in selected and key in exhausted and role['投递状态']=='岗位失效/关闭'
+                        and prior['岗位链接']==role['岗位链接']):
+                    role['链接说明'] = prior.get('链接说明')
         return {'schemaVersion': SCHEMA, '公司编码': code, '公司名称': M.company_name(master, code),
                 '志愿分组依据': '投递名额“公司总量”行 是否分BU可平行投递=' + str(self.bu_parallel(master).get(code) or '无名额规则'),
                 '站点': sites, '岗位': roles, '批次': (old or {}).get('批次'),
+                '投递名额': S.quota_projection(self.ctx, master, code),
                 '生成自': {'主表指纹': master.get('data_sha256'), '时间': now()}}
+
+    def refresh_pool(self, codes):
+        # Only the application component owns the pool and its leases.
+        import subprocess
+        script = self.root / '.agents/skills/job-application-assistant-v2/scripts/refresh-work-pool.mjs'
+        if not codes or not (self.handoff / '工作池.json').is_file():
+            return {'status': 'no_pool_changes'}
+        if not script.is_file():
+            return {'status': 'not_configured'}
+        try:
+            proc = subprocess.run(['node', str(script), str(self.root), *sorted(codes)],
+                                  capture_output=True, text=True, check=True, timeout=45)
+            return json.loads(proc.stdout)
+        except (subprocess.SubprocessError, ValueError, OSError) as error:
+            return {'status': 'error', 'reason': type(error).__name__, 'companies': sorted(codes)}
+
+    def refresh_quotas(self, master, companies=None):
+        changed = 0
+        for code, doc in self.docs().items():
+            if companies is not None and code not in companies:
+                continue
+            projection = S.quota_projection(self.ctx, master, code)
+            if doc.get('投递名额', []) != projection:
+                doc['投递名额'] = projection
+                self.save(doc)
+                changed += 1
+        return changed
 
     # ---------- refresh ----------
     def refresh(self, codes=None):
@@ -558,26 +599,24 @@ class Store:
         return {'applied': len(done), 'companiesRefreshed': affected, 'show_user_exactly': lines, 'waiting_for_new_link': info}
 
     def reverse(self):
-        """反向评审：读取投递回传，逐行给出“当前状态是X，更新状态是Y”，生成反向评审页；不改主表。"""
+        """反向评审：读取投递回传，逐行给出“当前状态是X，更新状态是Y”，生成反向评审页并自动回写。"""
         batch_id, docs = self.round()
         live = {c: d for c, d in docs.items() if d['批次']['状态'] in ACTIVE}
         if not live:
             raise SystemExit('没有已交接的投递批次')
         items, notes, _ = self._reverse_items()
-        master = self.ctx.load_master()
-        plan = S.propose(self.ctx, [{k: v for k, v in i.items() if k != 'outcomeKey'} for i in items], master) if items else []
-        lines = [p['text'] for p in plan]
         at = now()
         for d in live.values():
             d['批次']['状态'], d['批次']['更新时间'] = '等待反向评审', at
             self.save(d)
+        closed = self.reverse_confirm()
+        lines = closed['show_user_exactly']
         page = f"""<!doctype html><html lang=zh><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1"><title>反向评审</title>
 <style>body{{font:14px/1.5 -apple-system,"PingFang SC",sans-serif;margin:16px;max-width:1100px}}li{{margin:4px 0}}</style>
 <h1>反向评审 · 批次 {html.escape(batch_id)}</h1><p>生成时间：{html.escape(at)}</p>
-<h2>主表状态变更（需你确认）</h2><ul>{''.join('<li>' + html.escape(t) + '</li>' for t in lines) or '<li>无</li>'}</ul>
+<h2>主表状态变更（自动回写）</h2><ul>{''.join('<li>' + html.escape(t) + '</li>' for t in lines) or '<li>无</li>'}</ul>
 <h2>不改状态、需要你知道或处理的结果</h2><ul>{''.join('<li>' + html.escape(n['title'] + '：' + n['说明']) + '</li>' for n in notes) or '<li>无</li>'}</ul></html>"""
         (self.handoff / '反向评审.html').write_text(page, encoding='utf-8')
-        closed = self.reverse_confirm()
         return {**closed, 'state': '结果已回写', 'show_user_exactly': lines, 'notes': [n['title'] + '：' + n['说明'] for n in notes], 'review': '岗位交接/反向评审.html', 'requiresUserConfirmation': False}
 
     def _reverse_items(self):
@@ -607,15 +646,19 @@ class Store:
             if (d['批次'].get('确认') or {}).get('contentSha256') != content_sha(d):
                 raise SystemExit(f"{d['公司名称']} 的投递批次在确认后被改动，须重新正向评审")
         items, notes, roles = self._reverse_items()
+        changes = {}
         if items:
-            S.confirm(self.ctx, [{k: v for k, v in i.items() if k != 'outcomeKey'} for i in items], quote, f'反向评审 {batch_id}', refresh_handoff=False, component_result=True)
+            changes = S.confirm(self.ctx, [{k: v for k, v in i.items() if k != 'outcomeKey'} for i in items], quote, f'反向评审 {batch_id}', refresh_handoff=False, component_result=True)
         done = {i['outcomeKey'] for i in items} | {n['key'] for n in notes if n['event'] not in UNRESOLVED} | set(resolved)
         left = {k: v for k, v in roles.items() if k not in done}
         out = self.outcomes()
         out['roles'] = left
         self.save_outcomes(out)
-        summary = self.refresh_confirmed_statuses(live, done, left, batch_id)
-        return {'batchId': batch_id, 'companies': summary, 'statusChanges': len(items), 'unresolved': sorted(left),
+        summary = self.refresh_confirmed_statuses(set(live) | set(changes.get('affected_companies', [])), done, left, batch_id)
+        return {'batchId': batch_id, 'companies': summary, 'work_pool': self.refresh_pool(set(live) | set(changes.get('affected_companies', []))),
+                'statusChanges': len(items), 'unresolved': sorted(left),
+                'show_user_exactly': changes.get('show_user_exactly', []),
+                'quota_closure_changes': changes.get('quota_closure_changes', []),
                 'production_acceptance': S.sync_production_acceptance(self.ctx)}
 
     def refresh_confirmed_statuses(self, codes, done=(), unresolved=None, batch_id=None):

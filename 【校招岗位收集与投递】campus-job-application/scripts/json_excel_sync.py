@@ -12,6 +12,7 @@
   status    只读：显示某行当前状态
   propose   只读：生成“当前状态是X，更新状态是Y”的核对文本，不改任何文件
   confirm   用户确认后更新状态、确认台账和交接，同步 Excel 与工作区生产验收
+  refresh-quotas  刷新名额数量、确认指纹外的名额投影及 Excel，不改岗位状态
   report    只读：一家或多家公司的汇报（主链接、计划、管培/产培、岗位按状态、名额与占用）
   upsert    新增岗位（分配岗位编码）或按编码改非状态字段；不能改投递状态、链接和编码列
   link-exception  登记/撤销“官网无独立详情页”的链接例外（按岗位编码），用户确认后执行
@@ -924,7 +925,7 @@ def validate_quota(master):
             probs.append(where + f' 与第{seen[k]}行重复：同一公司同一范围只能有一条规则')
         seen[k] = r['row']
         lim = v.get('投递上限')
-        if not (isinstance(lim, int) and lim >= 0) and lim != '公司未披露':
+        if not (type(lim) is int and lim >= 0) and lim != '公司未披露':
             probs.append(where + f' 投递上限只能是非负整数或“公司未披露”：{lim!r}')
         for f in ('是否分BU可平行投递', '是否可以滚动投递'):
             if v.get(f) not in TRI:
@@ -936,33 +937,63 @@ def validate_quota(master):
 
 
 def scope_rows(ctx, master, company_code, scope=None, plan=None):
-    out = []
+    """一个岗位按编码只计一次。具名 BU 优先，计划相同不合并不同 BU。"""
+    company = []
     for name in ctx.sheets:
-        s = sheet_of(master, name)
-        idx = headers(s)
-        for r in s['rows']:
-            if r['row'] == 1 or row_kind(r, idx) != 'role' or cell_value(r, idx.get(M.COMPANY_CODE_COL, 0)) != company_code:
-                continue
-            if scope not in (None, '公司总量'):
-                bu = cell_value(r, idx['所属BU']) if '所属BU' in idx else None
-                pl = cell_value(r, idx['校招计划']) if '校招计划' in idx else None
-                if not ((bu and bu == scope) or (pl and plan and pl == plan)):
-                    continue
-            out.append((s, idx, r))
-    return out
+        sheet = sheet_of(master, name)
+        idx = headers(sheet)
+        for row in sheet['rows']:
+            if (row['row'] != 1 and row_kind(row, idx) == 'role'
+                    and cell_value(row, idx.get(M.COMPANY_CODE_COL, 0)) == company_code):
+                company.append((sheet, idx, row))
+    if scope in (None, '公司总量'):
+        return company
+    def col(item, key):
+        _, idx, row = item
+        return cell_value(row, idx[key]) if key in idx else None
+    if any(col(item, '所属BU') == scope for item in company):
+        return [item for item in company if col(item, '所属BU') == scope and
+                (plan in (None, '', '全部计划', '公司未披露') or not col(item, '校招计划')
+                 or col(item, '校招计划') == plan)]
+    name = scope if plan in (None, '', '全部计划', '公司未披露') else plan
+    return [item for item in company if col(item, '校招计划') == name]
+
+
+def quota_usage(ctx, master, v):
+    rows = scope_rows(ctx, master, v.get(M.COMPANY_CODE_COL), v['范围'], v.get('适用计划/批次'))
+    counted = set((ctx.cfg.get('quotaRule') or {}).get('countsStatuses', ())) - {'岗位待投递', '岗位终止'}
+    if v.get('是否可以滚动投递') != '是':
+        counted.add('岗位终止')
+    statuses = {cell_value(row, idx[M.ROLE_CODE_COL]): cell_value(row, idx[ctx.column])
+                for _, idx, row in rows if M.ROLE_CODE_COL in idx}
+    actual = {code for code, status in statuses.items() if status in counted}
+    pending = {code for code, status in statuses.items() if status == '岗位待投递'}
+    return rows, actual, pending
 
 
 def refresh_quota_counts(ctx, master):
-    """当前投递数量是派生列：每次保存按投递状态重新计算，不允许手填。"""
+    """当前投递数量只计实际占用，滚动范围释放已终止的名额。"""
     sh = quota_sheet(master)
-    rule = ctx.cfg.get('quotaRule') or {}
-    if not sh or not rule:
+    if not sh or not ctx.cfg.get('quotaRule'):
         return
-    counts = set(rule.get('countsStatuses', []))
     col = headers(sh)['当前投递数量']
     for r, v in quota_records(master):
-        rows = scope_rows(ctx, master, v.get(M.COMPANY_CODE_COL), v['范围'], v.get('适用计划/批次'))
-        set_cell(r, col, sum(1 for s_, idx, x in rows if cell_value(x, idx[ctx.column]) in counts))
+        _, actual, _ = quota_usage(ctx, master, v)
+        set_cell(r, col, len(actual))
+
+
+def quota_projection(ctx, master, code):
+    """运行态投影，仅传岗位编码，供回传和主表按岗位去重。"""
+    if not ctx.cfg.get('quotaRule'):
+        return []
+    out = []
+    for _, v in quota_records(master):
+        if v.get(M.COMPANY_CODE_COL) != code or type(v.get('投递上限')) is not int:
+            continue
+        rows, actual, _ = quota_usage(ctx, master, v)
+        ids = {cell_value(r, idx[M.ROLE_CODE_COL]) for _, idx, r in rows}
+        out.append({'范围': v['范围'], '投递上限': v['投递上限'], '岗位编码': sorted(ids), '已占用': sorted(actual)})
+    return out
 
 
 def set_quota_rules(ctx, items):
@@ -1002,7 +1033,16 @@ def set_quota_rules(ctx, items):
     if probs:
         raise SystemExit('名额表门禁拒绝写入（共 %d 处）：\n' % len(probs) + '\n'.join(probs[:50]))
     save_master(ctx, master)
+    refresh_quota_projection(ctx, master, companies)
     return {'companies': len(companies), 'rows': len(body)}
+
+
+def refresh_quota_projection(ctx, master, companies=None):
+    from company_store import Store
+    if not ctx.cfg.get('companyStore'):
+        return 0
+    return Store(ctx.root, ctx.labels_path).refresh_quotas(master, companies)
+
 
 
 def set_sheet_rows(ctx, sheet_name, rows):
@@ -1069,32 +1109,56 @@ def load_quotas(ctx, master):
     rule = ctx.cfg.get('quotaRule')
     if not rule:
         return None, []
-    qs = [{'company': v.get(M.COMPANY_CODE_COL), 'name': v['公司'], 'scope': v['范围'], 'plan': v.get('适用计划/批次'), 'limit': v['投递上限']}
-          for r, v in quota_records(master) if v.get('范围') == '公司总量' and isinstance(v.get('投递上限'), int)]
-    return rule, qs
+    return rule, [v for _, v in quota_records(master) if type(v.get('投递上限')) is int]
 
 
-def quota_closure(ctx, master):
-    """名额被用户选择填满后，同一名额范围内剩余的待筛选岗位 → 不符合用户要求。返回派生变更。"""
+def quota_closure(ctx, master, *, companies=None, notices=None):
+    """同一份主表上计算两层派生。一个岗位只派生一次，实际投满优先。"""
     rule, quotas = load_quotas(ctx, master)
-    derived, over = [], []
-    if not rule:
-        return derived, over
-    counts, sources, target = set(rule['countsStatuses']), set(rule['autoCloseFrom']), rule['autoCloseTo']
-    for q in quotas:
-        scope = scope_rows(ctx, master, q['company'])  # q['company'] 是公司编码
-        used = [r for s, idx, r in scope if cell_value(r, idx[ctx.column]) in counts]
-        if len(used) > q['limit']:
-            over.append(f"{q['name']}：已占用 {len(used)} 个，超过名额 {q['limit']}")
-        if len(used) >= q['limit']:
-            for s, idx, r in scope:
-                cur = cell_value(r, idx[ctx.column])
-                if cur in sources:
-                    key = row_key(s['name'], r, idx)
-                    derived.append({'key': key, 'from': cur, 'to': target, 'quota': q,
-                                    'text': f"{describe(key, master)}：当前状态是「{cur}」，更新状态是「{target}」"
-                                            f"（名额收口：本轮名额 {q['limit']} 已由用户选择占满）"})
-    return derived, over
+    derived, over = {}, []
+    for v in quotas:
+        code, limit = v.get(M.COMPANY_CODE_COL), v['投递上限']
+        if companies is not None and code not in companies:
+            continue
+        rows, actual, pending = quota_usage(ctx, master, v)
+        used, selected = len(actual), len(actual | pending)
+        name = f"{v['公司']}｜{v['范围']}"
+        if used > limit:
+            over.append(f"{name}：实际已投递 {used} 个，超过名额 {limit}")
+        if selected < limit:
+            continue
+        full = used >= limit
+        if not full and selected > limit and notices is not None:
+            notices.append(f"{name}：含备选共 {selected} 个，上限 {limit} 个，实际已投递 {used} 个")
+        sources = set(rule['autoCloseFrom'])
+        if full:
+            sources.add('岗位待投递')
+        target = '岗位失效/关闭' if full else rule['autoCloseTo']
+        reason = '名额用尽' if full else f'名额收口：本轮名额 {limit} 已由用户选择占满'
+        for sheet, idx, row in rows:
+            cur = cell_value(row, idx[ctx.column])
+            if cur not in sources:
+                continue
+            key = row_key(sheet['name'], row, idx)
+            identity = key_id(key)
+            if identity in derived and (not full or derived[identity].get('note')):
+                continue
+            q = {'company': code, 'name': v['公司'], 'scope': v['范围'],
+                 'plan': v.get('适用计划/批次'), 'limit': limit}
+            derived[identity] = {'key': key, 'from': cur, 'to': target, 'quota': q,
+                                 'note': '名额用尽' if full else None,
+                                 'text': f"{describe(key, master)}：当前状态是「{cur}」，更新状态是「{target}」（{reason}，{v['范围']}）"}
+    return list(derived.values()), over
+
+
+def status_companies(ctx, master, items):
+    codes = set()
+    for item in items:
+        key = resolve_key(ctx, master, item)
+        if M.kind_of(key['code']) == 'J':
+            _, idx, row = find_row(ctx, master, key)
+            codes.add(cell_value(row, idx[M.COMPANY_CODE_COL]))
+    return codes
 
 
 def sync_production_acceptance(ctx):
@@ -1137,11 +1201,17 @@ def confirm(ctx, items, quote, ref, *, refresh_handoff=True, component_result=Fa
                                   'shown_to_user': p['text'], 'user_quote': quote.strip() if quote else None,
                                   'confirmation_source': 'component_result' if component_result else 'user',
                                   'confirmation_ref': ref, 'confirmed_at': at, 'applied_at': None})
-    derived, over = quota_closure(ctx, master)
-    if over:
-        raise SystemExit('超过本轮名额，拒绝确认（未写入任何文件）：' + '；'.join(over))
+    companies = status_companies(ctx, master, items)
+    notices = []
+    derived, over = quota_closure(ctx, master, companies=companies, notices=notices)
     for p in derived:
         s, idx, row = find_row(ctx, master, p['key'])
+        companies.add(p['quota']['company'])
+        if p['note']:
+            err = check_field(ctx, NOTE_COL, p['note'], 'role')
+            if err:
+                raise SystemExit(err)
+            set_cell(row, idx[NOTE_COL], p['note'])
         set_cell(row, idx[ctx.column], p['to'])
         ledger['entries'].append({'id': uuid.uuid4().hex, 'key': p['key'], 'from': p['from'],
                                   'from_excel': excel_now.get(key_id(p['key']), ''), 'to': p['to'],
@@ -1149,25 +1219,26 @@ def confirm(ctx, items, quote, ref, *, refresh_handoff=True, component_result=Fa
                                   'confirmation_source': 'component_result' if component_result else 'user',
                                   'confirmation_ref': ref, 'confirmed_at': at, 'applied_at': None,
                                   'derived_by': 'quota_closure', 'quota': p['quota']})
-    refresh_digest(master)
+    # A row explicitly selected just as the quota filled has a single final ledger entry.
+    affected = {key_id(p['key']) for p in plan + derived}
+    if affected:
+        latest = {key_id(e['key']): e for e in ledger['entries'] if key_id(e['key']) in affected}
+        ledger['entries'] = [e for e in ledger['entries'] if key_id(e['key']) not in affected
+                             or e is latest[key_id(e['key'])]]
     save_master(ctx, master)
     save_json(ctx.ledger_path, ledger)
-    if refresh_handoff:
-        companies = set()
-        for item in items:
-            if item['to'] not in ('岗位已投递', '岗位失效/关闭'):
-                continue
-            key = resolve_key(ctx, master, item)
-            _, idx, row = find_row(ctx, master, key)
-            companies.add(cell_value(row, idx[M.COMPANY_CODE_COL]))
-        if companies:
-            from company_store import Store
-            Store(ctx.root, ctx.labels_path).refresh_confirmed_statuses(companies)
+    if refresh_handoff and companies:
+        from company_store import Store
+        store = Store(ctx.root, ctx.labels_path)
+        store.refresh_confirmed_statuses(companies)
     synced = write_or_defer(ctx)
-    result = {'confirmed': len(plan), 'show_user_exactly': [p['text'] for p in plan] + [p['text'] for p in derived],
+    result = {'confirmed': len(plan), 'quota_notices': notices, 'quota_exceeded': over,
+              'affected_companies': sorted(companies), 'show_user_exactly': [p['text'] for p in plan] + [p['text'] for p in derived] + notices,
               'quota_closure_changes': [p['text'] for p in derived], 'excel_written': synced.get('written', False),
               'excel_sync': synced, 'next': '告知结果后继续其他可执行任务'}
     if refresh_handoff:
+        if companies:
+            result['work_pool'] = store.refresh_pool(companies)
         result['production_acceptance'] = sync_production_acceptance(ctx)
     return result
 
@@ -1953,7 +2024,6 @@ def _plain(v):
 def company_report(ctx, company):
     """只读：从主数据汇总一家公司的汇报口径（主链接、计划、管培/产培、岗位按状态、名额与占用）。"""
     master = ctx.load_master()
-    counts = set((ctx.cfg.get('quotaRule') or {}).get('countsStatuses', []))
     code = company if M.kind_of(company) == 'C' else M.resolve_company(master, company)
     if not code:
         raise SystemExit('公司主数据中没有这家公司: ' + company)
@@ -1989,9 +2059,12 @@ def company_report(ctx, company):
     for _, v in quota_records(master):
         if v.get(M.COMPANY_CODE_COL) != code:
             continue
-        lim, cur = v.get('投递上限'), v.get('当前投递数量')
+        lim = v.get('投递上限')
+        _, actual, pending = quota_usage(ctx, master, v)
+        cur = len(actual)
         quotas.append({**{k: v.get(k) for k in ('范围', '适用计划/批次', '投递上限', '当前投递数量', '是否分BU可平行投递', '是否可以滚动投递')},
-                       '剩余': lim - (cur or 0) if isinstance(lim, int) else '公司未披露'})
+                       '当前投递数量': cur, '待投递备选数': len(pending),
+                       '剩余': max(lim - cur, 0) if type(lim) is int else '公司未披露'})
     return {'公司': company, '公司编码': code, '地区表': sorted(set(regions)), '公司行状态': placeholder,
             '投递站点': [{k: v[k] for k in ('站点', '登录链接', '账号核对页', '状态')} | {'站点编码': sc}
                      for sc, v in M.sites(master).items() if v['公司编码'] == code],
@@ -1999,7 +2072,7 @@ def company_report(ctx, company):
             '校招计划': {'数量': len([v for v in plans if v.get('计划')]),
                        '计划': [{k: v.get(k) for k in ('计划', '投递关系', '盘点状态', '核验日期')} for v in plans if v.get('计划')],
                        '管培/产培计划': [v.get('计划') for v in plans if v.get('计划') and TRAINEE_PLAN.search(str(v.get('计划')))]},
-            '岗位': {'总数': len(roles), '按投递状态': by_status, '用户已选（计入名额）': sum(r[ctx.column] in counts for r in roles),
+            '岗位': {'总数': len(roles), '按投递状态': by_status, '待投递备选数': by_status.get('岗位待投递', 0),
                    '列表': roles},
             '投递名额': quotas}
 
@@ -2017,6 +2090,7 @@ def main():
     p.add_argument('--limit', type=int, default=30, help='最多展开行数，0 为全部')
     sub.add_parser('write')
     sub.add_parser('sync-auto')
+    sub.add_parser('refresh-quotas')
     p = sub.add_parser('query')
     p.add_argument('--company')
     p.add_argument('--sheet')
@@ -2112,6 +2186,11 @@ def main():
                'cells_json_vs_excel_diff': changed, 'excel_only_sheets': extra,
                'status_changes': len(ch), 'status_changes_without_user_confirmation': len(miss)}
         code = 1 if (probs or fprobs or miss or leftover or over) else 0
+    elif a.cmd == 'refresh-quotas':
+        with exclusive(ctx):
+            m = ctx.load_master()
+            save_master(ctx, m)
+            out = {'projected': refresh_quota_projection(ctx, m), 'excel_sync': write_or_defer(ctx)}
     elif a.cmd == 'status':
         m = ctx.load_master()
         key = resolve_key(ctx, m, {'code': a.code, 'sheet': a.sheet})
@@ -2119,13 +2198,15 @@ def main():
         out = {'key': key, 'status': cell_value(row, idx[ctx.column]) or ''}
     elif a.cmd == 'propose':
         m = ctx.load_master()
-        plan = propose(ctx, read(a.input), m)
+        items = read(a.input)
+        plan = propose(ctx, items, m)
         sim = copy.deepcopy(m)
         for p_ in plan:
             s_, idx_, row_ = find_row(ctx, sim, p_['key'])
             set_cell(row_, idx_[ctx.column], p_['to'])
-        derived, over = quota_closure(ctx, sim)
-        out = {'show_user_exactly': [p_['text'] for p_ in plan] + [d['text'] for d in derived],
+        notices = []
+        derived, over = quota_closure(ctx, sim, companies=status_companies(ctx, sim, items), notices=notices)
+        out = {'show_user_exactly': [p_['text'] for p_ in plan] + [d['text'] for d in derived] + notices, 'quota_notices': notices,
                'user_changes': len(plan), 'quota_closure_changes': len(derived), 'quota_exceeded': over,
                'rule': '必须把 show_user_exactly 原样展示给用户并取得明确确认后，才能用同一 input 调用 confirm'}
     elif a.cmd == 'confirm':

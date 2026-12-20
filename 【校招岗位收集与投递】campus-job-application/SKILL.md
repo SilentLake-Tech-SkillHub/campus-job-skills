@@ -1,8 +1,8 @@
 ---
 name: campus-job-application
-description: Use for every campus-job company search in this project — work through the master JSON's 待搜索 queue (or companies the user names), verify official plans and in-scope roles, write results only through the fixed script, get user confirmation for every status change, and hand confirmed roles to the application component through forward review. It never fills or submits applications.
+description: Use for every campus-job company search in this project — work through the master JSON's 待搜索 queue (or companies the user names), verify official plans and in-scope roles, write results only through the fixed script, apply approved quota closures and confirmed receipts, get user confirmation for other status changes, and hand confirmed roles to the application component through forward review. It never fills or submits applications.
 metadata:
-  version: "2.1.13"
+  version: "2.1.13.1"
 ---
 
 # 校招岗位搜索与主表维护
@@ -22,7 +22,7 @@ metadata:
 - 数据文件保护统一遵循[数据文件保护边界](references/data-file-protection.md)，执行前读取该唯一规则来源。
 - 记录唯一、覆盖更新：每类信息只有一个存放位置、只保留最新一版。禁止追加旧结论、另存副本/历史/备份、按批次另起同类文件；搜索过程文件放工作区以外的临时目录，结论写回后即删除。回滚只靠 git。
 - 投递状态只能用标签组文件里的标签（一组一个文件）：岗位行用 `产品管理/投递状态标签.json`，公司行用 `产品管理/公司状态标签.json`；每行一个、不得为空，写入前由脚本统一检查。每家公司在每张地区表固定一行公司行，有没有岗位都保留。任何状态变化先propose展示；用户原话已点明岗位及目标状态时以该原话直接confirm，组件发现的其它变更攒到轮末一次确认，不停其它公司。状态确认不使用预览指纹，不重复询问。反向评审自动回写，只告知结果。`upsert` 只改非状态字段。
-- 名额收口：用户的选择占满某公司“投递名额”表里“公司总量”的上限后，同公司剩余“岗位待筛选”在同一次确认中改为“岗位不符合用户要求”。用户选满之前，任何 Agent 不得因名额剔除岗位。
+- 公司总量、计划和 BU 按各自整数上限统计，共用渠道按岗位去重。允许选超上限的备选，待投递不计实际名额。待投递加实际占用达到上限，仅将未选的岗位待筛选改为岗位不符合用户要求。岗位已投递、岗位推进中、岗位offer 计入实际占用，岗位终止仅在明确可滚动时释放。实际投满优先，同一次确认或反向回写将同范围剩余岗位待投递、岗位待筛选改为岗位失效/关闭，备注名额用尽，逐行告知，无需二次确认。
 - 确认状态时同步写Excel；被占用写不进自动延后。结束前用固定sync-auto，不再询问。
 - 用户状态确认和反向评审回写在交接刷新后调用工作区生产验收入口，通过 `production_acceptance` 返回实际同步结果。轮末 Hook 补偿未完成的同步。
 

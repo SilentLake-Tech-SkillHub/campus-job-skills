@@ -464,7 +464,8 @@ class ConversationReminderTests(unittest.TestCase):
         result, _, _, _ = self.invoke('Stop', 'search-session', pending_value=('', {}), sync_value={'quota_full_but_unclosed': ['X：当前状态是A，更新状态是B']})
         self.assertEqual(result['decision'], 'block')
         self.assertNotIn('未写入 Excel', result['reason'])
-        self.assertIn('propose', result['reason'])
+        self.assertIn('实际投满自动关闭', result['reason'])
+        self.assertNotIn('等待确认', result['reason'])
 
     def test_disabled_session_keeps_write_protection(self):
         result, _, _, _ = self.invoke('PreToolUse', tool_name='Edit',

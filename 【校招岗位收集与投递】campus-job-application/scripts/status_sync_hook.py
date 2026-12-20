@@ -124,7 +124,7 @@ def rules_text(cfg, root=None):
             + '   公司行=岗位名称与岗位链接均为空的行；每家公司在其出现的每张地区表固定一行公司行，有没有岗位都保留，新增岗位不占用公司行。\n'
             + f'2. 数据文件保护统一遵循 {Path(__file__).resolve().parent.parent / "references/data-file-protection.md"}，执行前读取该唯一规则来源。\n'
             '3. 状态变更按需求文档6.6：用户原话已点明岗位和目标状态，展示后以该原话直接confirm；组件发现的其他变更攒到轮末一次确认，不停其他公司；反向评审结果自动回写、只告知。行一律按编码引用（岗位编码 J000001；公司行=地区表+公司编码 C00001）。岗位链接、投递链接、站点的登录链接/账号核对页只能用 relink / set-apply-link / set-site-links（先 --preview 给用户看，确认后带原话执行），不能用 upsert 直接改。官网无独立详情页的岗位，链接例外备注只能用 link-exception 写（先 --preview 给用户看，确认后执行）。\n'
-            '4. 名额收口：用户的选择占满本轮名额后，同范围剩余“岗位待筛选”由 confirm 自动改为“岗位不符合用户要求”，并在 propose 中一并展示；名额未被用户选满前不得剔除任何岗位。\n'
+            '4. 名额收口：公司、计划、BU 分范围统计。允许超额备选，待投递不占实际名额。选满仅收口未选待筛选，实际投满同轮自动关闭剩余待投递和待筛选并备注名额用尽，逐行告知，无需二次确认。\n'
             '5. 确认状态时同步写Excel；文件被占用无法写入时自动延后，不询问用户。结束前调用固定sync-auto处理其余待同步。\n'
             '6. 记录唯一：每类信息只有一个存放位置、只保留最新一版，更新=覆盖原值；禁止追加“旧结论/历史研究记录”，禁止另存副本/历史/备份，禁止按批次另起同类文件；回滚靠 git。岗位交接/ 下只允许固定文件（见 AGENTS.md）。\n'
             '7. 组件软锁：.agents/skills/campus-job-application/、.agents/skills/job-application-assistant-v2/ 的代码和 Hook 配置默认只读；用户在对话里明确批准修改组件后，本会话可以修改（12 小时内有效，用户说“收回授权”即失效），或由用户本人把 产品管理/组件维护.json 的“开启”改为 true。需要修改时先说明要改什么并请用户批准；AI 不得写开关文件和批准记录（.runtime/组件维护批准.json）。')
@@ -833,10 +833,10 @@ def main():
         if extra:
             notes.append(extra.strip())
         if quota.get('quota_full_but_unclosed'):
-            notes.append('名额已被用户选满但仍有岗位未收口：' + '；'.join(quota['quota_full_but_unclosed'][:5])
-                         + '。请用 json_excel_sync.py propose 把收口变更原样给用户看并等待确认。')
+            notes.append('选岗或实际投满后仍有岗位未收口：' + '；'.join(quota['quota_full_but_unclosed'][:5])
+                         + '。按原确认或反向回写核对派生变更，实际投满自动关闭并告知。')
         if notes:
-            ask = ' 请报告固定同步入口返回的实际错误并处理。' if extra else ' 然后结束本轮等待回答。'
+            ask = ' 请报告固定同步入口返回的实际错误并处理。' if extra else ''
             emit({'decision': 'block', 'reason': '结束前必须处理：' + ' '.join(notes) + ask})
             return 0
         emit({})

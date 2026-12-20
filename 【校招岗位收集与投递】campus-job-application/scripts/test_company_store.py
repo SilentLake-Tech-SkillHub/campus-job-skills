@@ -192,7 +192,7 @@ print(json.dumps({'status': 'updated', 'rows': 1}))
         self.assertEqual((out['written'], out['removed']), (3, []))
         self.assertEqual(sorted(p.name for p in (self.root / '岗位交接/公司').glob('*.json')), ['C00001.json', 'C00002.json', 'C00003.json'])
         jia = self.doc()
-        self.assertEqual(set(jia), {'schemaVersion', '公司编码', '公司名称', '志愿分组依据', '站点', '岗位', '批次', '生成自'})
+        self.assertEqual(set(jia), {'schemaVersion', '公司编码', '公司名称', '志愿分组依据', '站点', '岗位', '投递名额', '批次', '生成自'})
         self.assertEqual([(s['站点编码'], s['站点']) for s in jia['站点']], [('S0001', 'https://jia.jobs.example.cn'), ('S0002', 'https://game.jia.example.cn')])
         ai = jia['岗位'][0]
         self.assertEqual((ai['岗位编码'], ai['站点编码'], ai['岗位链接'], ai['官方岗位ID'], ai['投递链接'], ai['城市选项']),
@@ -412,6 +412,52 @@ print(json.dumps({'status': 'updated', 'rows': 1}))
         self.assertEqual(self.doc()['站点'][0]['账号核对页'], 'https://jia.jobs.example.cn/me')
 
     # ---------- 反向评审 ----------
+    def test_quota_projection_keeps_confirmation_and_reverse_shows_closed_reserve(self):
+        labels = self.root / '产品管理/labels.json'
+        config = json.loads(labels.read_text())
+        config['quotaRule'] = {'countsStatuses':['岗位已投递'], 'autoCloseFrom':['岗位待筛选'],
+                               'autoCloseTo':'岗位不符合用户要求'}
+        self.write('产品管理/labels.json',config)
+        self.handed()
+        before = self.doc()['批次']['确认']['contentSha256']
+        src = self.root/'policy.txt'
+        src.write_text('每人限投一个岗位')
+        rules = [{'公司':'甲公司','范围':'公司总量','适用计划/批次':'全部计划','投递上限':1,
+                  '是否分BU可平行投递':'否','是否可以滚动投递':'否','规则原文':src.read_text(),
+                  '来源/核验日期':'来源：甲公司-校招FAQ 核验日期：2026-10-20','原文出处文件':str(src)}]
+        self.sync('set-quota-rules','--input',self.write('quota.json',rules))
+        self.assertEqual(self.doc()['投递名额'][0]['已占用'],[])
+        self.assertEqual(self.doc()['批次']['确认']['contentSha256'],before)
+        self.outcome(J_AI,'submission_confirmed','AI产品经理')
+        # Optional sibling integration. The application component owns its pool.
+        from component_dependencies import contract_path
+        import shutil
+        package = contract_path('toolArguments').parent.parent
+        test_pool = (package/'scripts/refresh-work-pool.mjs').is_file() and shutil.which('node') and os.name != 'nt'
+        if test_pool:
+            entry = self.root/'.agents/skills/job-application-assistant-v2'
+            entry.parent.mkdir(parents=True)
+            entry.symlink_to(package, target_is_directory=True)
+            runs = self.root/'.runtime/application/runs'
+            runs.mkdir(parents=True,exist_ok=True)
+            self.write('岗位交接/工作池.json',{})
+            self.write(runs/'company-batch-by-queue.json',{'queue':'company-run'})
+            self.write(runs/'company-run.json',{'id':'company-run','sourceBatchId':self.doc()['批次']['批次编号'],
+                'companies':[{'companyId':'C00001','status':'running','loginScope':'example',
+                              'tasks':[{'roleId':J_GAME,'taskId':'task-game'}]}]})
+        result = self.run_cmd('reverse')
+        if test_pool:
+            self.assertEqual(result['work_pool'],{'status':'refreshed','companies':['C00001']})
+            self.assertIn('closedAt', json.loads((runs/'company-run.json').read_text()))
+        self.assertEqual(len(result['quota_closure_changes']),1)
+        self.assertIn('名额用尽',(self.root/result['review']).read_text())
+        current = self.doc()
+        self.assertEqual(current['投递名额'][0]['已占用'],[J_AI])
+        self.assertEqual(current['批次']['状态'],'已回写')
+        self.assertFalse(current['批次']['进度']['待投递'])
+        self.assertEqual(current['批次']['确认']['contentSha256'],before)
+        self.assertEqual(next(r['投递状态'] for r in current['岗位'] if r['岗位编码']==J_GAME),'岗位失效/关闭')
+
     def test_reverse_review_applies_results_without_waiting_for_user_confirmation(self):
         self.set_order((J_AI, 1), (J_GAME, 2))
         self.run_cmd('forward')
