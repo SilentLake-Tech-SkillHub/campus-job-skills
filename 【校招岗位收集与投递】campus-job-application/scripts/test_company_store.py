@@ -445,7 +445,14 @@ print(json.dumps({'status': 'updated', 'rows': 1}))
             self.write(runs/'company-run.json',{'id':'company-run','sourceBatchId':self.doc()['批次']['批次编号'],
                 'companies':[{'companyId':'C00001','status':'running','loginScope':'example',
                               'tasks':[{'roleId':J_GAME,'taskId':'task-game'}]}]})
-        result = self.run_cmd('reverse')
+        store = C.Store(self.root, '产品管理/labels.json')
+        write_outcomes = store.save_outcomes
+        def check_projection_before_removal(out):
+            self.assertEqual(self.doc()['投递名额'][0]['已占用'], [J_AI])
+            self.assertIn(J_AI, store.outcomes()['roles'])
+            return write_outcomes(out)
+        with patch.object(store, 'save_outcomes', side_effect=check_projection_before_removal):
+            result = store.reverse()
         if test_pool:
             self.assertEqual(result['work_pool'],{'status':'refreshed','companies':['C00001']})
             self.assertIn('closedAt', json.loads((runs/'company-run.json').read_text()))

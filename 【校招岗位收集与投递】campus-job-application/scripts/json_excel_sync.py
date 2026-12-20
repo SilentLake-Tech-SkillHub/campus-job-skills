@@ -1231,6 +1231,10 @@ def confirm(ctx, items, quote, ref, *, refresh_handoff=True, component_result=Fa
         from company_store import Store
         store = Store(ctx.root, ctx.labels_path)
         store.refresh_confirmed_statuses(companies)
+    elif companies:
+        # Publish the new charges while the original receipts are still visible.
+        # A concurrent queue read can see both, but de-duplicates by role code.
+        refresh_quota_projection(ctx, master, companies)
     synced = write_or_defer(ctx)
     result = {'confirmed': len(plan), 'quota_notices': notices, 'quota_exceeded': over,
               'affected_companies': sorted(companies), 'show_user_exactly': [p['text'] for p in plan] + [p['text'] for p in derived] + notices,
